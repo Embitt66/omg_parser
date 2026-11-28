@@ -1,0 +1,11 @@
+# STRONG keywords: any single hit is enough (unless negative.txt hits).
+# One Python regex per line, case-insensitive. Patterns starting with a letter/digit get an
+# automatic LEFT word boundary; the right side is open. "#" = comment, write hashtags as \#tag.
+qt(?=\d|\b|quick|creator|widgets)
+qml
+qt\s*quick
+c\+\+
+cpp
+rust\b
+wayland
+embedded\s+linux

@@ -1,0 +1,6 @@
+# Employers never to send to either profile (case-insensitive substrings in post text).
+# Added 2026-11-25 at the user's request.
+Алабуга
+Alabuga
+Алабуга Старт
+Alabuga Start

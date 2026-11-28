@@ -1,0 +1,11 @@
+# Negative patterns: if any matches, the post is ignored (CVs / job seekers, not vacancies).
+# Lines starting with "#" are comments, so write hashtags as \#tag (regex-escaped).
+ищу\s+работу
+\#резюме
+\#ищу\b
+\#resume
+\#cv\b
+\#lookingforjob
+\#ищуработу
+looking\s+for\s+(a\s+)?job
+open\s+to\s+work

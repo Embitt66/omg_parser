@@ -1,0 +1,16 @@
+# TECH / dev words: required together with a niche keyword (they do not trigger alone).
+developer
+разработчи
+программист
+engineer
+инженер
+c\+\+
+cpp
+qt(?=\d|\b|quick|creator|widgets)
+qml
+rust\b
+desktop
+embedded
+linux
+backend
+системн

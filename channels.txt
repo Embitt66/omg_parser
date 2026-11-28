@@ -1,0 +1,61 @@
+# jobwatch channel list. One @username or t.me link per line; "#" starts a comment.
+# FALLBACK ONLY: the monitor watches the Telegram folder "работа"; this file is used only if that
+# folder is missing (and by folder_sync.py to seed the folder). Private invite links (t.me/+HASH) ok.
+# In fallback mode new public channels are auto-joined, max 5 per 5-min cycle.
+# Verified via https://t.me/s/<name> on 2026-11-02 (last post date, subscribers).
+
+# --- C / C++ / Qt / Embedded / Rust
+@forcpp              # Job for C, C++ Developers (new.hr), ~3.7K, daily
+@cppdevjob           # Proglib: вакансии по C++/C, ~6.9K, daily
+@c_rabota            # C/C++ Работа вакансии, ~1.75K, daily
+@runello_rus_c20     # C++ / Embedded Job Offers, ~9.2K, daily
+@cppjobs             # C++ вакансии, small (~460), last post 2026-03
+@rust_jobs_feed      # Rust Jobs: aggregated Rust vacancies/CVs, ~4K
+
+# --- GameDev (lots of C++ roles)
+@devjobs             # Game Development Jobs, ~44K
+@gamedevjob          # Работа в геймдеве, ~46K
+@ingamejob_dev       # InGameJob: Programming & Development, ~4.9K
+
+# --- Remote / relocation for Russian speakers
+@remocate            # Remocate: релокация, удалёнка, вакансии, ~141K
+@relocateme          # Relocate.Me: international jobs + relocation, ~35K
+@habr_career         # Хабр Карьера, ~34K
+@it_vakansii_jobs    # СЕТИ: IT & Digital вакансии с контактами HR, ~102K
+@remote_it_jobs      # Remote IT Jobs, ~950, last post 2026-05
+@remotejobss         # Remote Jobs (English, worldwide), ~162K
+
+# --- Crypto / Web3 / Fintech (often paid in stablecoins)
+@cryptojobslist      # CryptoJobsList, ~62K
+@web3hiring          # Web3 Jobs daily feed, ~61K
+@cryptodevjobs       # CryptoMarshall: dev/DevOps/QA in crypto, remote, ~3.9K
+@jobs_cryptos        # Jobs in Crypto (RU/EN), ~5K, last post 2026-10
+@workingincrypto     # Блокчейн Hunter: вакансии в крипте, ~29K
+@careers_crypto      # CC | Крипто Вакансии, ~26K
+@cryptoheadhunter    # Крипто HeadHunter | Web3 Jobs, ~21K
+@opento_crypto       # Crypto Jobs: Fintech, Web3, ~9K
+@fintech_work        # Работа в финтехе: fintech/crypto/blockchain, ~2.9K
+
+# --- iGaming / betting / casino
+@betting_job         # Работа в ставках: Betting/Gambling/iGaming, ~13K
+@opento_igaming      # iGaming Jobs LENKEP: betting/gambling/casino, ~13K
+@igaming_hunter      # iGaming Hunter: gambling/betting/crypto, ~13K
+@igaming_work        # iGaming jobs / вакансии, ~18K
+@igaming_lenkep      # iGaming: Сербия и удалёнка (LENKEP), ~3.1K
+@n33ded_iGaming      # iGaming JOBS (NEEDED), ~470
+
+# --- English (added 2026-11-03)
+@remotejobshg        # Remote Crypto Jobs (EN), ~32.6K, best C++/Rust density
+@remoteit            # Remote IT (Inflow, EN), ~51.9K
+@remoteok            # Remote Jobs by Remote OK (EN), ~12.9K
+@jobs_global_startups # Work in Startups – Remote (EN), ~13.2K
+@spinhire            # SPINHIRE iGaming Jobs (EN), tiny
+
+# --- 1C / junior IT (added 2026-11-25 for Maksim Doronin)
+@r1job               # Р1: вакансии 1С для джунов и мидлов
+@esres_1c            # 1С Работа (штат и аутстаффинг), daily
+@FastCodeCareer      # 1С Stars: вакансии разработчиков 1С
+@resume1c            # вакансии и резюме 1С (резюме отсекает negative.txt)
+@joboneC             # Р1: вакансии 1С для синьоров (дополнительный поток разработчиков)
+@jobforjunior        # Job for Junior (new.hr), IT&Digital для начинающих
+@workayte            # Работа в ИТ, общий русскоязычный поток (встречается C++/Qt)

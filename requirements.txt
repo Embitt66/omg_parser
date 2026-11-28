@@ -1,0 +1,5 @@
+# Python 3.10+
+# Telegram source monitoring (monitor.py, login.py and folder tools).
+Telethon>=1.36,<2
+# Additional root certificates for HTTPS sources on Windows.
+certifi

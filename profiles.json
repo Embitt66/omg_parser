@@ -1,0 +1,23 @@
+{
+  "profiles": [
+    {
+      "id": "evgeniy",
+      "name": "Евгений",
+      "keywords_strong": "keywords_strong.txt",
+      "keywords_niche": "keywords_niche.txt",
+      "keywords_tech": "keywords_tech.txt",
+      "negative": "negative.txt",
+      "reported": "reported.jsonl"
+    },
+    {
+      "id": "maksim",
+      "name": "Максим Доронин",
+      "telegram": "maksim3vrot",
+      "keywords_strong": "profiles/maksim/keywords_strong.txt",
+      "keywords_niche": "profiles/maksim/keywords_niche.txt",
+      "keywords_tech": "profiles/maksim/keywords_tech.txt",
+      "negative": "negative.txt",
+      "reported": "reported_maksim.jsonl"
+    }
+  ]
+}

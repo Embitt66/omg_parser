@@ -1,0 +1,14 @@
+# NICHE keywords: match ONLY if the post also hits keywords_tech.txt (broad words, noisy alone).
+igaming
+casino
+казино
+gambling
+гемблинг
+slots
+usdt
+криптокошел
+кошел
+wallet
+трейдинг
+trading
+crypto
