@@ -1,0 +1,23 @@
+# STRONG keywords for Maksim Doronin (@maksim3vrot): any single hit is enough
+# (unless negative.txt hits). Same Qt/C++ patterns as Evgeniy so shared vacancies
+# tag both profiles; no Rust/Wayland/embedded-Linux (those stay Evgeniy-only).
+# One Python regex per line, case-insensitive. Patterns starting with a letter/digit
+# get an automatic LEFT word boundary; the right side is open. "#" = comment.
+qt(?=\d|\b|quick|creator|widgets)
+qml
+qt\s*quick
+c\+\+
+cpp
+# 1C / 1С:Предприятие — he is studying this and is open to that track.
+# Do not use a bare 1c: it would fire on "1click" and similar.
+1[cс]:?\s*предприят
+1[cс]:?\s*enterprise
+1[cс](?:\s*|[-_/])(?:программист|разработчи|developer|dev\b)
+(?:программист|разработчи|developer)\w{0,10}\s*[-_]?\s*1[cс]\b
+\#1[cс]\b
+
+# Junior / intern 1C phrasing that may omit "программист/разработчик"
+# (bare "стажёр"/"junior" is intentionally not a keyword: still need a stack hit).
+1[cс](?:\s*|[-_/])(?:стаж[её]р|intern|junior|младш)
+(?:стаж[её]р|intern|junior|младш\w*)\s*[-_]?\s*1[cс]\b
+стажировк\w*\s+.{0,40}1[cс]\b

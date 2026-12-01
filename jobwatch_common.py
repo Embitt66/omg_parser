@@ -1,4 +1,6 @@
-"""Shared helpers for the jobwatch Telegram job-vacancy monitor."""
+"""Shared helpers for the jobwatch collectors: env files, the Telegram client, channel
+refs, the per-profile keyword filter and the message filter. Persisted state (seen
+URLs/messages, vacancies, deliveries) lives in jobwatch_db (state/jobwatch.db)."""
 from __future__ import annotations
 
 import asyncio
@@ -8,9 +10,6 @@ import logging
 import os
 import re
 import sqlite3
-import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,8 +17,6 @@ BASE = Path(__file__).resolve().parent
 SESSION_DIR = BASE / "session"
 SESSION_PATH = SESSION_DIR / "jobwatch"          # Telethon appends ".session"
 LOGIN_STATE = SESSION_DIR / "login_state.json"
-STATE_DIR = BASE / "state"
-SEEN_DB = STATE_DIR / "seen.sqlite"
 LOG_DIR = BASE / "logs"
 CHANNELS_FILE = BASE / "channels.txt"
 KEYWORDS_FILE = BASE / "keywords.txt"            # legacy single list (used only if strong file missing)
@@ -28,12 +25,10 @@ KEYWORDS_NICHE_FILE = BASE / "keywords_niche.txt"
 KEYWORDS_TECH_FILE = BASE / "keywords_tech.txt"
 NEGATIVE_FILE = BASE / "negative.txt"
 PROFILES_FILE = BASE / "profiles.json"
+BLACKLIST_FILE = BASE / "employer_blacklist.txt"
 DEFAULT_PROFILE_ID = "evgeniy"
-MATCHES_FILE = BASE / "matches.jsonl"
 TELEGRAM_ENV = BASE / "telegram.env"
-WEBHOOK_ENV = BASE / "webhook.env"
 JOBWATCH_ENV = BASE / "jobwatch.env"
-WEBHOOK_FAILED = STATE_DIR / "webhook_failed.jsonl"
 
 # Keep the device fingerprint identical between login and the monitor so
 # Telegram sees one stable "device" for this session.
@@ -210,6 +205,14 @@ def load_patterns(path: Path) -> list[tuple[str, re.Pattern]]:
     return out
 
 
+def load_lines(path: Path) -> list[str]:
+    """Non-empty, non-comment lines of a plain config file (no regex compilation)."""
+    if not path.exists():
+        return []
+    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
 @dataclass
 class KeywordFilter:
     """Single-profile filter: match = no negative AND (any strong OR (any niche AND any tech)).
@@ -305,15 +308,13 @@ class Profile:
     id: str
     name: str
     telegram: str | None
-    reported: Path
     filter: KeywordFilter
 
 
 def _default_profiles() -> list[Profile]:
     flt = KeywordFilter.from_files()
     flt.profile_id = DEFAULT_PROFILE_ID
-    return [Profile(id=DEFAULT_PROFILE_ID, name="Евгений", telegram=None,
-                    reported=BASE / "reported.jsonl", filter=flt)]
+    return [Profile(id=DEFAULT_PROFILE_ID, name="Евгений", telegram=None, filter=flt)]
 
 
 def load_profile_configs() -> list[Profile]:
@@ -333,7 +334,6 @@ def load_profile_configs() -> list[Profile]:
         if not pid or pid in seen:
             continue
         seen.add(pid)
-        default_reported = "reported.jsonl" if pid == DEFAULT_PROFILE_ID else f"reported_{pid}.jsonl"
         flt = KeywordFilter(
             profile_id=pid,
             strong_file=_abs_from_base(row.get("keywords_strong") or KEYWORDS_STRONG_FILE),
@@ -346,7 +346,6 @@ def load_profile_configs() -> list[Profile]:
             id=pid,
             name=str(row.get("name") or pid),
             telegram=tg,
-            reported=_abs_from_base(row.get("reported") or default_reported),
             filter=flt,
         ))
     return out or _default_profiles()
@@ -438,93 +437,10 @@ def cleanup_session_snapshot(dst: Path) -> None:
         p.unlink(missing_ok=True)
 
 
-def load_reported_links(path: Path) -> set[str]:
-    links: set[str] = set()
-    if not path.exists():
-        return links
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            link = rec.get("link")
-            if link:
-                links.add(str(link))
-    return links
-
-
-def append_reported(path: Path, record: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-
 def text_hash(text: str) -> str:
     norm = re.sub(r"https?://\S+", "", text.lower())
     norm = re.sub(r"[\W_]+", " ", norm).strip()
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()
-
-
-# ------------------------------------------------------------------- state
-class State:
-    def __init__(self, path: Path = SEEN_DB):
-        STATE_DIR.mkdir(mode=0o700, exist_ok=True)
-        self.db = sqlite3.connect(str(path), timeout=30)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript("""
-        CREATE TABLE IF NOT EXISTS seen_msg (chat_id INTEGER, msg_id INTEGER, ts REAL,
-            PRIMARY KEY (chat_id, msg_id));
-        CREATE TABLE IF NOT EXISTS seen_text (hash TEXT PRIMARY KEY, ts REAL, link TEXT);
-        CREATE TABLE IF NOT EXISTS last_id (chat_id INTEGER PRIMARY KEY, msg_id INTEGER);
-        CREATE TABLE IF NOT EXISTS channel_state (key TEXT PRIMARY KEY, chat_id INTEGER,
-            title TEXT, status TEXT, error TEXT, retry_after REAL, updated REAL);
-        """)
-        self.db.commit()
-
-    def msg_seen(self, chat_id: int, msg_id: int) -> bool:
-        return self.db.execute("SELECT 1 FROM seen_msg WHERE chat_id=? AND msg_id=?",
-                               (chat_id, msg_id)).fetchone() is not None
-
-    def mark_msg(self, chat_id: int, msg_id: int) -> None:
-        self.db.execute("INSERT OR IGNORE INTO seen_msg VALUES (?,?,?)", (chat_id, msg_id, time.time()))
-        self.db.commit()
-
-    def text_seen(self, h: str) -> bool:
-        return self.db.execute("SELECT 1 FROM seen_text WHERE hash=?", (h,)).fetchone() is not None
-
-    def mark_text(self, h: str, link: str) -> None:
-        self.db.execute("INSERT OR IGNORE INTO seen_text VALUES (?,?,?)", (h, time.time(), link))
-        self.db.commit()
-
-    def get_last_id(self, chat_id: int) -> int | None:
-        r = self.db.execute("SELECT msg_id FROM last_id WHERE chat_id=?", (chat_id,)).fetchone()
-        return r[0] if r else None
-
-    def set_last_id(self, chat_id: int, msg_id: int) -> None:
-        self.db.execute("""INSERT INTO last_id VALUES (?,?) ON CONFLICT(chat_id)
-                           DO UPDATE SET msg_id=MAX(msg_id, excluded.msg_id)""", (chat_id, msg_id))
-        self.db.commit()
-
-    def channel(self, key: str):
-        return self.db.execute("SELECT chat_id,title,status,error,retry_after FROM channel_state WHERE key=?",
-                               (key,)).fetchone()
-
-    def username_ids(self) -> dict[int, str]:
-        """chat_id -> username for channels.txt entries we have joined/resolved."""
-        return {cid: key.split(":", 1)[1] for key, cid in
-                self.db.execute("SELECT key, chat_id FROM channel_state WHERE key LIKE 'username:%' AND chat_id IS NOT NULL")}
-
-    def set_channel(self, key: str, chat_id=None, title=None, status=None, error=None, retry_after=None):
-        self.db.execute("""INSERT INTO channel_state VALUES (?,?,?,?,?,?,?)
-            ON CONFLICT(key) DO UPDATE SET chat_id=COALESCE(excluded.chat_id, chat_id),
-            title=COALESCE(excluded.title, title), status=excluded.status, error=excluded.error,
-            retry_after=excluded.retry_after, updated=excluded.updated""",
-                        (key, chat_id, title, status, error, retry_after, time.time()))
-        self.db.commit()
 
 
 # ------------------------------------------------------------------ output
@@ -561,103 +477,53 @@ def message_link(chat, msg_id: int) -> str:
 
 
 def build_record(chat, msg, keywords: list[str]) -> dict:
+    """Normalized record of a Telegram post, same keys as the board adapters:
+    title = first line of the post, channel/board = @username."""
     username = entity_username(chat)
+    where = f"@{username}" if username else str(getattr(chat, "id", ""))
+    text = msg.message or ""
     return {
-        "channel": f"@{username}" if username else str(getattr(chat, "id", "")),
-        "title": getattr(chat, "title", None) or username or "",
+        "source": "telegram",
+        "channel": where,
+        "board": where,
+        "title": text.strip().split("\n", 1)[0][:160],
+        "company": "",
         "link": message_link(chat, msg.id),
         "date": msg.date.isoformat() if msg.date else None,
-        "text": msg.message or "",
+        "text": text,
         "keywords": keywords,
     }
 
 
-def append_match(record: dict, path: Path = MATCHES_FILE) -> None:
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-
-def process_message(chat, msg, flt, state: State) -> dict | None:
+def process_message(chat, msg, flt, state, store=None) -> dict | None:
     """Filter + dedupe one message. Returns a record if it is a new match.
     The record includes a 'profiles' list (e.g. ["evgeniy"], ["maksim"], or both).
-    Older matches.jsonl lines without this field should be treated as evgeniy-only."""
+
+    store(record) persists a new match (monitor.py passes a jobwatch_db.insert_vacancy
+    wrapper). It runs before anything is marked seen, so if it raises nothing is lost:
+    unmarked, the message is fetched again by the poll loop."""
     text = (msg.message or "").strip()
     chat_id = getattr(chat, "id", None) or 0
     if state.msg_seen(chat_id, msg.id):
         return None
-    state.mark_msg(chat_id, msg.id)
     if hasattr(flt, "check_profiles"):
         ok, pos, _neg, profiles = flt.check_profiles(text)
     else:
         ok, pos, _neg = flt.check(text)
         profiles = [DEFAULT_PROFILE_ID] if ok else []
-    if not ok:
-        return None
-    h = text_hash(text)
-    link = message_link(chat, msg.id)
-    if state.text_seen(h):
-        log.info("duplicate text skipped: %s", link)
-        return None
-    state.mark_text(h, link)
-    rec = build_record(chat, msg, pos)
-    rec["profiles"] = profiles
+    rec = None
+    if ok:
+        h = text_hash(text)
+        if state.text_seen(h):
+            log.info("duplicate text skipped: %s", message_link(chat, msg.id))
+        else:
+            rec = build_record(chat, msg, pos)
+            rec["profiles"] = profiles
+            if store is not None:
+                store(rec)
+            state.mark_text(h, rec["link"])
+    state.mark_msg(chat_id, msg.id)
     return rec
-
-
-# ----------------------------------------------------------------- webhook
-@dataclass
-class Webhook:
-    url: str | None = None
-    headers: dict = field(default_factory=dict)
-    retries: int = 6
-
-    @classmethod
-    def from_env(cls) -> "Webhook":
-        env = load_env_file(WEBHOOK_ENV)
-        url = env.get("WEBHOOK_URL") or None
-        key = env.get("WEBHOOK_KEY", "")
-        headers = {"Content-Type": "application/json", "User-Agent": "jobwatch/1.0"}
-        if key:
-            tmpl = env.get("WEBHOOK_AUTH_HEADER") or "Authorization: Bearer {key}"
-            if "{key}" not in tmpl and "<key>" not in tmpl:
-                tmpl = tmpl.rstrip() + " {key}"
-            tmpl = tmpl.replace("<key>", "{key}")
-            name, _, value = tmpl.partition(":")
-            headers[name.strip()] = value.strip().replace("{key}", key)
-        return cls(url=url, headers=headers, retries=int(env.get("WEBHOOK_RETRIES", "6")))
-
-    def _post_once(self, payload: bytes) -> int:
-        req = urllib.request.Request(self.url, data=payload, headers=self.headers, method="POST")
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.status
-
-    async def send(self, record: dict) -> bool:
-        if not self.url:
-            return False
-        payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
-        delay = 5.0
-        for attempt in range(1, self.retries + 1):
-            try:
-                status = await asyncio.to_thread(self._post_once, payload)
-                if 200 <= status < 300:
-                    log.info("webhook ok (%s) %s", status, record.get("link"))
-                    return True
-                log.warning("webhook status %s (attempt %d)", status, attempt)
-            except urllib.error.HTTPError as e:
-                log.warning("webhook HTTP %s (attempt %d)", e.code, attempt)
-                if 400 <= e.code < 500 and e.code not in (408, 409, 425, 429):
-                    break
-            except Exception as e:  # never crash on webhook problems
-                log.warning("webhook error %r (attempt %d)", e, attempt)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 300)
-        log.error("webhook gave up for %s; saved to %s", record.get("link"), WEBHOOK_FAILED.name)
-        try:
-            with open(WEBHOOK_FAILED, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
-        return False
 
 
 # ------------------------------------------------------------------ folder

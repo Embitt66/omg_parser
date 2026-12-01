@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Long-running Telegram listener: watches the chats in the Telegram folder "работа"
-(fallback: channels.txt if the folder does not exist), filters by keywords,
-writes matches to matches.jsonl and POSTs them to the webhook (webhook.env).
+(fallback: channels.txt if the folder does not exist), filters by keywords and stores
+matches in state/jobwatch.db (origin 'live'), where acp_worker.py picks them up.
 
 Reloads channels/keywords every --reload seconds and on SIGHUP.
 Exit codes: 0 normal stop, 3 = session not logged in (supervisor will not restart).
 """
+from __future__ import annotations
+
 import argparse
 import asyncio
 import logging
@@ -17,8 +19,9 @@ from logging.handlers import RotatingFileHandler
 
 from telethon.utils import get_peer_id
 
-from jobwatch_common import (FOLDER_NAME, LOG_DIR, ChannelRef, MatchFilter, State, Webhook,
-                             append_match, entity_username, folder_peers, get_folder, load_channels,
+import jobwatch_db as jdb
+from jobwatch_common import (FOLDER_NAME, LOG_DIR, ChannelRef, MatchFilter,
+                             entity_username, folder_peers, get_folder, load_channels,
                              make_client, process_message, remember_username,
                              resolve_folder_entities, secure_session_files)
 
@@ -45,9 +48,8 @@ class Monitor:
     def __init__(self, args):
         self.args = args
         self.client = make_client()
-        self.state = State()
+        self.state = jdb.CollectorState(jdb.connect())
         self.filter = MatchFilter.from_files()
-        self.webhook = Webhook.from_env()
         self.watched: dict[int, object] = {}       # chat_id -> entity
         self.refs: list[ChannelRef] = []
         self.reload_event = asyncio.Event()
@@ -122,7 +124,7 @@ class Monitor:
 
     async def refresh_channels(self):
         self.filter.reload()
-        self.webhook = Webhook.from_env()
+        jdb.sync_config(self.state.db, self.filter)    # profiles/keywords/blacklist for the agent
         self.refs = load_channels()
         for cid, uname in self.state.username_ids().items():
             remember_username(cid, uname)
@@ -199,15 +201,19 @@ class Monitor:
                 log.debug("last id for %s: %r", pid, e)
 
     # ------------------------------------------------------------ messages
+    def _store(self, rec: dict) -> None:
+        """Persist a new match for the agent. process_message calls it before the
+        message is marked seen, so a failure here only makes the poll loop retry."""
+        vid, _ = jdb.insert_vacancy(self.state.db, rec, origin="live")
+        jdb.mark_vacancy_profiles(self.state.db, vid, rec.get("profiles") or [],
+                                  rec.get("keywords") or [])
+
     async def handle(self, chat, msg, source: str):
-        rec = process_message(chat, msg, self.filter, self.state)
+        rec = process_message(chat, msg, self.filter, self.state, store=self._store)
         self.state.set_last_id(chat.id, msg.id)
         if not rec:
             return
         log.info("MATCH [%s] %s %s", source, rec["link"], rec["keywords"])
-        append_match(rec)
-        if self.webhook.url:
-            asyncio.create_task(self.webhook.send(rec))
 
     async def on_new_message(self, event):
         try:
@@ -259,8 +265,7 @@ class Monitor:
             return NOT_AUTHORIZED
         secure_session_files()
         me = await self.client.get_me()
-        log.info("logged in as @%s; webhook %s", me.username or me.id,
-                 "configured" if self.webhook.url else "not configured")
+        log.info("logged in as @%s", me.username or me.id)
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGHUP, self.reload_event.set)
         stop = asyncio.Event()
@@ -275,6 +280,7 @@ class Monitor:
         for t in tasks + [stopper]:
             t.cancel()
         await self.client.disconnect()
+        self.state.db.close()
         if stopper in done:
             log.info("stopped by signal")
             return 0

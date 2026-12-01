@@ -1,7 +1,8 @@
 *.env
-delivery.json
 state/
 session/
 logs/
 venv/
 __pycache__/
+acp_poc_workspace/*.log
+agent_workspace/*.log

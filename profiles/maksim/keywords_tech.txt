@@ -1,0 +1,2 @@
+# TECH keywords for Maksim: intentionally empty (used only together with niche).
+# His prefilter is strong-keywords only, plus the shared negative.txt list.

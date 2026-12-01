@@ -1,4 +1,8 @@
-# Employers never to send to either profile (case-insensitive substrings in post text).
+# Employers never to send to any profile. One name per line; the collectors mirror this
+# file into the company registry (state/jobwatch.db, status=blacklisted) every cycle.
+# Names are compared normalized: legal forms (LLC/ООО/GmbH/...) are dropped and the
+# ru/en spellings of one name match each other ("Алабуга" = "Alabuga"). "#" = comment.
+# Companies the agent or you add through set_company_status / jobwatch_cli live in the DB too.
 # Added 2026-11-25 at the user's request.
 Алабуга
 Alabuga

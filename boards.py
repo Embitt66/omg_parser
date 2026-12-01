@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""boards.py: poll English job boards and feed the jobwatch pipeline (same filter, matches.jsonl, webhook).
+"""boards.py: poll job boards and feed the jobwatch pipeline (hard filter -> state/jobwatch.db).
 
 Sources (one small adapter each, a failing source never breaks the others):
   himalayas, tether, hn, cryptojobslist, web3career, qtforum, wwr, remoteok, hhru
 
-Each item is normalized to the monitor.py record plus board fields:
+Each item is normalized to a record with the board fields:
   {source, channel (=board name), board, title, company, link, date (ISO UTC),
-   location, restrictions, ru_ok (True/False/None), salary, text, keywords}
-Dedupe: state/seen.sqlite table board_seen (URL) + seen_text (text hash, shared with monitor).
-First time a source is seen it is SEEDED: all items marked seen, matches go to
-boards_initial.jsonl only (no webhook, no matches.jsonl).
+   location, restrictions, ru_ok (True/False/None), salary, text}
+Everything is stored in the single store state/jobwatch.db (jobwatch_db.py):
+  seen_urls (URL) + seen_texts (text hash, shared with monitor.py) for dedupe,
+  vacancies for the matches (origin 'live'); acp_worker.py screens them from there.
+First time a source is seen it is SEEDED: all items marked seen, matches stored with
+origin 'initial' (archive only: the agent worker does not process them by default).
 
-Usage: venv/bin/python boards.py [--once] [--loop] [--interval 1800] [--only himalayas,hn]
-                                 [--dry-run] [--log-file logs/boards.log] [-v]
+Usage: python3 boards.py [--once | --loop] [--interval 1800] [--only himalayas,hn]
+                                 [--dry-run] [--db state/jobwatch.db] [--log-file logs/boards.log] [-v]
 """
 from __future__ import annotations
 
-import argparse, asyncio, html, json, logging, os, random, re, sqlite3, sys, time
+import argparse, asyncio, html, json, logging, random, re, sys, time
 import urllib.error, urllib.parse, urllib.request
 import ssl
 import certifi
@@ -24,13 +26,12 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 
-from jobwatch_common import (BASE, MATCHES_FILE, SEEN_DB, MatchFilter, Webhook, text_hash)
+from jobwatch_common import MatchFilter
+import jobwatch_db as jdb
 import hh_ru
 
 log = logging.getLogger("jobwatch.boards")
-INITIAL_FILE = BASE / "boards_initial.jsonl"
 UA = "Mozilla/5.0 (X11; Linux x86_64) jobwatch-boards/1.0 (personal job alerts; low volume)"
 TIMEOUT = 30
 MAX_TEXT = 6000
@@ -272,14 +273,79 @@ SEEKER = re.compile(r"(?i)(job wanted|open (to|for) (work|new|international|oppo
                     r"\d+\s*years? (of )?experience|^experienced .*(developer|engineer)|for hire|hire me|my services|"
                     r"seeking (a |new )?(job|role|position|opportunit))")
 
+_JSON_LD = re.compile(r'<script type="application/ld\+json">(.*?)</script>', re.S)
 
-def a_qtforum(http: Http) -> list[dict]:
+
+def _qt_topic_op(http, link):
+    """OP and replies of a forum.qt.io topic, from the JSON-LD embedded in the
+    topic page. The instance hides /t/<id>.json and topic RSS from anonymous
+    users, but the server-rendered shell always carries schema.org data.
+
+    Returns (op_author, op_date, op_text, replies) with replies = [(author,
+    text), ...] capped to 3; all None when the OP could not be extracted."""
+    m = re.search(r"/topic/(\d+)", link or "")
+    if not m:
+        return None, None, None, None
+    try:
+        page = http.get(link, "text/html").decode("utf-8", "replace")
+    except Exception as e:
+        log.warning("qtforum: topic page %s failed: %r", link, e)
+        return None, None, None, None
+    ld = _JSON_LD.search(page)
+    if ld is None:
+        return None, None, None, None
+    try:
+        data = json.loads(html.unescape(ld.group(1)))
+    except ValueError:
+        return None, None, None, None
+    q = data.get("mainEntity") or data
+    op_text = strip_html(q.get("text") or "")
+    if not op_text:
+        return None, None, None, None
+    op_author = ((q.get("author") or {}).get("name")) or ""
+    op_date = q.get("dateCreated") or ""
+    replies = []
+    for ans in list(q.get("suggestedAnswer") or []) + list(q.get("acceptedAnswer") or []):
+        r_author = ((ans.get("author") or {}).get("name")) or "?"
+        r_text = strip_html(ans.get("text") or "")[:400]
+        if r_text:
+            replies.append((r_author, r_text))
+    return op_author, str(op_date), op_text, replies[:3]
+
+
+def _qt_body(op_author, op_date, op_text, replies) -> str:
+    """Vacancy body with explicit OP/reply labeling so the screener agent never
+    confuses the topic author with people answering (often with their resumes)."""
+    head = "OP" + (" by " + op_author if op_author else "")
+    if op_date:
+        head += ", " + op_date
+    body = head + ":\n" + op_text
+    if replies:
+        body += "\n\nReplies in topic (other users, not the vacancy author):\n" \
+                + "\n".join("- %s: %s" % r for r in replies)
+    return body
+
+
+def a_qtforum(http: Http, st=None) -> list[dict]:
     out = []
     for it, g in _rss_items(http.xml("https://forum.qt.io/category/23.rss")):
         title = html.unescape(g("title"))
-        body = strip_html(g("description"))
-        r = rec("qtforum", "Qt Forum Jobs", title, g("author") or "", g("link"), iso(g("pubDate")), "", None, None, body)
-        if SEEKER.search(title):
+        link = g("link")
+        if st is not None and st.url_seen(link):
+            continue          # the OP fetch costs a page load: only unseen topics
+        op_author, op_date, op_text, replies = _qt_topic_op(http, link)
+        if op_text is None:
+            # The category feed's description is the LATEST post of the topic
+            # (whatever bumped it), not the opening post — label it honestly.
+            body = "Latest post in the topic (OP unavailable, may be a reply):\n" \
+                   + strip_html(g("description"))
+            author, date = g("author") or "", g("pubDate")
+        else:
+            body = _qt_body(op_author, op_date, op_text, replies)
+            author, date = op_author, (op_date or g("pubDate"))
+        r = rec("qtforum", "Qt Forum Jobs", title, author, link,
+                iso(date) if date else None, "", None, None, body)
+        if SEEKER.search(title) or SEEKER.search(op_text or ""):
             r["_skip"] = "job seeker post"
         out.append(r)
     return out
@@ -329,43 +395,7 @@ ADAPTERS = {"himalayas": a_himalayas, "tether": a_tether, "hn": a_hn, "cryptojob
             "hhru": a_hhru}
 
 
-# ------------------------------------------------------------------ state
-class BoardState:
-    def __init__(self, path: Path = SEEN_DB):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), timeout=60, check_same_thread=False)  # hhru adapter reads it from a worker thread
-        self.db.execute("PRAGMA busy_timeout=60000")
-        self.db.executescript("""
-        CREATE TABLE IF NOT EXISTS seen_text (hash TEXT PRIMARY KEY, ts REAL, link TEXT);
-        CREATE TABLE IF NOT EXISTS board_seen (url TEXT PRIMARY KEY, source TEXT, ts REAL, hash TEXT, matched INTEGER);
-        CREATE TABLE IF NOT EXISTS board_meta (source TEXT PRIMARY KEY, seeded REAL, last_ok REAL, last_err TEXT, last_count INTEGER);
-        """)
-        self.db.commit()
-
-    def seeded(self, src):
-        row = self.db.execute("SELECT seeded FROM board_meta WHERE source=?", (src,)).fetchone()
-        return row is not None and row[0] is not None
-    def url_seen(self, url): return self.db.execute("SELECT 1 FROM board_seen WHERE url=?", (url,)).fetchone() is not None
-    def text_seen(self, h): return self.db.execute("SELECT 1 FROM seen_text WHERE hash=?", (h,)).fetchone() is not None
-
-    def mark(self, url, src, h, matched):
-        self.db.execute("INSERT OR IGNORE INTO board_seen VALUES (?,?,?,?,?)", (url, src, time.time(), h, int(matched)))
-        if matched:
-            self.db.execute("INSERT OR IGNORE INTO seen_text VALUES (?,?,?)", (h, time.time(), url))
-
-    def finish(self, src, ok, count=0, err=None, seed=False):
-        row = self.db.execute("SELECT seeded FROM board_meta WHERE source=?", (src,)).fetchone()
-        seeded = (row[0] if row else None) or (time.time() if seed else None)
-        if ok:
-            self.db.execute("INSERT INTO board_meta VALUES (?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET "
-                            "seeded=excluded.seeded, last_ok=excluded.last_ok, last_err=NULL, last_count=excluded.last_count",
-                            (src, seeded, time.time(), None, count))
-        else:
-            self.db.execute("INSERT INTO board_meta (source, seeded, last_err) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET last_err=excluded.last_err",
-                            (src, seeded, (err or "")[:300]))
-        self.db.commit()
-
-
+# ------------------------------------------------------------------ filters
 def board_check(flt, r: dict) -> tuple[bool, list[str], list[str]]:
     """Boards are stricter than Telegram: crypto/iGaming boards mention usdt/wallet/crypto in almost every
     posting, so niche+tech only counts in the HEADER (title, company, tags); strong keywords (Qt/QML/C++/Rust/...)
@@ -376,24 +406,11 @@ def board_check(flt, r: dict) -> tuple[bool, list[str], list[str]]:
     return flt.board_check(text, header)
 
 
-def dedupe_hash(r: dict) -> str:
-    # title+company+body (without the board-specific header) so the same role on several boards / country copies collapses
-    body = r["text"].split("\n\n", 1)[-1]
-    return text_hash(f"{r['title']}|{r['company']}|{body[:3000]}".lower())
-
-
-def append_line(path: Path, obj: dict):
-    data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
-
-
 # ------------------------------------------------------------------ cycle
-async def cycle(a, flt: MatchFilter, st: BoardState, hook: Webhook) -> dict:
+async def cycle(a, flt: MatchFilter, st: jdb.CollectorState) -> dict:
     flt.reload()
+    if not a.dry_run:
+        jdb.sync_config(st.db, flt)      # profiles/keywords/blacklist as the agent sees them
     http = Http()
     summary, t0 = {}, time.time()
     for name, fn in ADAPTERS.items():
@@ -404,53 +421,52 @@ async def cycle(a, flt: MatchFilter, st: BoardState, hook: Webhook) -> dict:
             if name == "hhru":
                 seeding = not st.seeded(name)
                 items = await asyncio.to_thread(fn, http, st, a.dry_run, seeding)
+            elif name == "qtforum":
+                items = await asyncio.to_thread(fn, http, st)
             else:
                 items = await asyncio.to_thread(fn, http)
         except (hh_ru.HhBlocked, hh_ru.HhUnavailable) as e:
             log.error("source %s BLOCKED/UNAVAILABLE: %s", name, e)
-            st.finish(name, False, err=repr(e))
+            if not a.dry_run:
+                st.finish_source(name, False, err=repr(e))
             summary[name] = f"FAIL {type(e).__name__}"
             continue
         except Exception as e:
             log.error("source %s FAILED: %r", name, e)
-            st.finish(name, False, err=repr(e))
+            if not a.dry_run:
+                st.finish_source(name, False, err=repr(e))
             summary[name] = f"FAIL {type(e).__name__}"
             continue
         seeding = not st.seeded(name)
-        new = matched = sent = 0
+        new = matched = 0
         for r in items:
             if not r.get("link"):
                 continue
             if st.url_seen(r["link"]):
                 continue
             new += 1
-            h = dedupe_hash(r)
+            h = jdb.dedupe_hash(r["title"], r["company"], r["text"])
             skip = r.pop("_skip", None)
             ok, kws, profiles = board_check(flt, r) if not skip else (False, [], [])
             dup = ok and st.text_seen(h)
-            if not a.dry_run:
-                st.mark(r["link"], name, h, ok and not dup)
-            if not ok:
-                continue
             if dup:
-                log.info("duplicate text skipped: %s", r["link"]); continue
-            matched += 1
-            r["keywords"] = kws
-            r["profiles"] = profiles
-            if seeding:
-                r["seeded_at"] = datetime.now(timezone.utc).isoformat()
-                if not a.dry_run: append_line(INITIAL_FILE, r)
-                continue
-            log.info("MATCH [%s] %s | %s | %s | ru_ok=%s", name, r["title"][:80], r["company"][:40], r["link"], r["ru_ok"])
-            if a.dry_run:
-                continue
-            append_line(MATCHES_FILE, r)
-            if await hook.send(r):
-                sent += 1
+                log.info("duplicate text skipped: %s", r["link"])
+            elif ok:
+                matched += 1
+                if seeding:
+                    log.info("SEED [%s] %s | %s | %s", name, r["title"][:80], r["company"][:40], r["link"])
+                else:
+                    log.info("MATCH [%s] %s | %s | %s | ru_ok=%s", name, r["title"][:80], r["company"][:40], r["link"], r["ru_ok"])
+                if not a.dry_run:
+                    # store first, mark seen after: a crash in between only repeats the idempotent insert
+                    r["keywords"], r["profiles"] = kws, profiles
+                    vid, _ = jdb.insert_vacancy(st.db, r, origin="initial" if seeding else "live")
+                    jdb.mark_vacancy_profiles(st.db, vid, profiles, kws)
+            if not a.dry_run:
+                st.mark_url(r["link"], name, h, ok and not dup)
         if not a.dry_run:
-            st.db.commit()
-            st.finish(name, True, len(items), seed=seeding)
-        summary[name] = f"{len(items)} items, {new} new, {matched} match" + (" (SEEDED, no webhook)" if seeding else f", {sent} webhooked")
+            st.finish_source(name, True, len(items), seed=seeding)
+        summary[name] = f"{len(items)} items, {new} new, {matched} match" + (" (SEEDED, archive only)" if seeding else "")
         log.info("source %s: %s in %.1fs", name, summary[name], time.time() - ts)
     log.info("cycle done in %.1fs: %s", time.time() - t0, json.dumps(summary, ensure_ascii=False))
     return summary
@@ -466,16 +482,22 @@ def setup_logging(log_file, verbose):
 
 
 async def main(a) -> int:
-    flt, st, hook = MatchFilter.from_files(), BoardState(), Webhook.from_env()
-    log.info("boards poller start: sources=%s interval=%ss webhook=%s", a.only or list(ADAPTERS), a.interval, bool(hook.url))
-    while True:
-        try:
-            await cycle(a, flt, st, hook)
-        except Exception as e:
-            log.exception("cycle crashed: %r", e)
-        if not a.loop:
-            return 0
-        await asyncio.sleep(a.interval + random.uniform(0, 60))
+    flt = MatchFilter.from_files()
+    # hhru/qtforum adapters call st.url_seen from to_thread workers: the connection must
+    # not be bound to the loop thread. Access stays serialized (one worker at a time).
+    st = jdb.CollectorState(jdb.connect(a.db, check_same_thread=False))
+    log.info("boards poller start: sources=%s interval=%ss db=%s", a.only or list(ADAPTERS), a.interval, a.db)
+    try:
+        while True:
+            try:
+                await cycle(a, flt, st)
+            except Exception as e:
+                log.exception("cycle crashed: %r", e)
+            if not a.loop:
+                return 0
+            await asyncio.sleep(a.interval + random.uniform(0, 60))
+    finally:
+        st.db.close()
 
 
 if __name__ == "__main__":
@@ -485,6 +507,7 @@ if __name__ == "__main__":
     ap.add_argument("--interval", type=int, default=1800)
     ap.add_argument("--only", type=lambda s: [x.strip() for x in s.split(",") if x.strip()], default=None)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--db", default=str(jdb.DB_PATH), help="jobwatch.db location")
     ap.add_argument("--log-file")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()

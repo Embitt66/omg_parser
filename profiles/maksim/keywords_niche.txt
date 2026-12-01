@@ -1,0 +1,3 @@
+# NICHE keywords for Maksim: intentionally empty.
+# He has no iGaming/crypto/USDT requirement; vacancies in those areas still
+# reach him if they also hit a STRONG keyword (C++/Qt/QML/1C).
